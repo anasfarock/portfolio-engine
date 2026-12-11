@@ -1,5 +1,5 @@
 fastapi
-uvicorn
+uvicorn[standard]
 sqlalchemy
 psycopg2-binary
 pydantic
@@ -16,3 +16,8 @@ celery
 yfinance
 feedparser
 passlib[bcrypt]
+beautifulsoup4
+requests
+pandas
+numpy
+cryptography

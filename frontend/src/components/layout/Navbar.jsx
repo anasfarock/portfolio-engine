@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import AvatarDropdown from '../ui/AvatarDropdown';
-import { Activity, BarChart2, Newspaper, TrendingUp, Menu, X } from 'lucide-react';
+import { Activity, BarChart2, Newspaper, TrendingUp, Sparkles, Menu, X } from 'lucide-react';
 
 const NAV_LINKS = [
     { to: '/dashboard', label: 'Dashboard', icon: Activity },
     { to: '/markets',   label: 'Markets',   icon: BarChart2 },
     { to: '/analytics', label: 'Analytics', icon: TrendingUp },
+    { to: '/insights',  label: 'Insights',  icon: Sparkles },
     { to: '/news',      label: 'News',      icon: Newspaper },
 ];
 
@@ -102,7 +103,7 @@ export default function Navbar() {
             {/* ── Mobile drawer ── */}
             <div
                 className={`sm:hidden overflow-hidden transition-all duration-300 ease-in-out ${
-                    mobileOpen ? 'max-h-64 opacity-100' : 'max-h-0 opacity-0'
+                    mobileOpen ? 'max-h-80 opacity-100' : 'max-h-0 opacity-0'
                 }`}
             >
                 <div className="px-4 pb-4 pt-1 flex flex-col gap-1 border-t border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-900/95">

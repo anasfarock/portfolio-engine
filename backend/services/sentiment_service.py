@@ -7,6 +7,7 @@ Optimized for 8GB VRAM GPUs (e.g. RTX 2070) with batch processing.
 import os
 import json
 import re
+import time
 import requests
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
@@ -20,13 +21,11 @@ HOLDING_SENT_CACHE_PREFIX = "sentiment:holding:"
 HOLDING_SENT_CACHE_TTL = 180  # 3 minutes
 
 # Ollama Configuration
-OLLAMA_HOST = os.getenv("OLLAMA_BASE_URL")
-if not OLLAMA_HOST:
-    # In Docker on Windows/Mac, host.docker.internal reaches the host machine Ollama instance
-    OLLAMA_HOST = "http://host.docker.internal:11434"
-
-# 4-bit quantized Mistral 7B (standard 'mistral' or 'mistral:7b-instruct-q4_K_M' ~4.1GB VRAM)
+# Priority: explicit OLLAMA_BASE_URL -> host native Ollama (e.g. Apple Silicon Metal / CUDA)
+# -> in-compose Ollama container -> localhost.
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "mistral")
+_OLLAMA_CHECK_TTL = 15  # seconds
+_ollama_state = {"checked_at": 0.0, "host": None}
 
 # Known market catalyst keyword patterns for classification
 CATALYST_PATTERNS = {
@@ -77,18 +76,58 @@ BEARISH_KEYWORDS = {
 }
 
 
-def is_ollama_available() -> bool:
-    """Quick health check to determine if local Ollama daemon is reachable."""
-    try:
-        res = requests.get(f"{OLLAMA_HOST}/api/tags", timeout=1.5)
-        return res.status_code == 200
-    except Exception:
-        # Fallback check on localhost:11434 if host.docker.internal failed
+def _candidate_ollama_hosts() -> list[str]:
+    explicit = os.getenv("OLLAMA_BASE_URL")
+    if explicit:
+        return [explicit.rstrip("/")]
+    candidates = [
+        "http://host.docker.internal:11434",
+        os.getenv("OLLAMA_INTERNAL_URL", "http://ollama:11434").rstrip("/"),
+        "http://localhost:11434",
+    ]
+    seen = []
+    for c in candidates:
+        if c and c not in seen:
+            seen.append(c)
+    return seen
+
+
+def _model_present(tags_payload: dict, target_model: str) -> bool:
+    models_list = tags_payload.get("models") or []
+    target = target_model.lower()
+    target_base = target.split(":")[0]
+    for m in models_list:
+        name = (m.get("name") or m.get("model") or "").lower()
+        if name == target or name == f"{target_base}:latest" or name.split(":")[0] == target_base:
+            return True
+    return False
+
+
+def _resolve_ollama_host(force: bool = False) -> str | None:
+    """Finds a reachable Ollama endpoint that has OLLAMA_MODEL ready."""
+    now = time.time()
+    if not force and (now - _ollama_state["checked_at"]) < _OLLAMA_CHECK_TTL:
+        return _ollama_state["host"]
+
+    active = None
+    for host in _candidate_ollama_hosts():
         try:
-            res = requests.get("http://localhost:11434/api/tags", timeout=1.0)
-            return res.status_code == 200
+            timeout = 1.2 if "ollama:" in host else 0.7
+            res = requests.get(f"{host}/api/tags", timeout=timeout)
+            if res.status_code == 200 and _model_present(res.json(), OLLAMA_MODEL):
+                active = host
+                break
         except Exception:
-            return False
+            continue
+
+    _ollama_state["checked_at"] = now
+    _ollama_state["host"] = active
+    return active
+
+
+def is_ollama_available() -> bool:
+    """Quick health check to determine if an Ollama daemon with the model ready is reachable."""
+    return _resolve_ollama_host() is not None
 
 
 def _nlp_extract_catalysts(text: str) -> list[str]:
@@ -170,9 +209,13 @@ def _ollama_batch_analyze(articles: list[models.NewsArticle]) -> list[dict]:
         "JSON output:"
     )
 
+    host = _resolve_ollama_host()
+    if not host:
+        return [_nlp_fallback_score(a.title, a.summary) for a in articles]
+
     try:
         res = requests.post(
-            f"{OLLAMA_HOST}/api/generate",
+            f"{host}/api/generate",
             json={
                 "model": OLLAMA_MODEL,
                 "prompt": prompt,
@@ -184,12 +227,17 @@ def _ollama_batch_analyze(articles: list[models.NewsArticle]) -> list[dict]:
                     "num_ctx": 2048
                 }
             },
-            timeout=30
+            timeout=45
         )
         if res.status_code == 200:
             data = res.json()
             raw_response = data.get("response", "")
             parsed = json.loads(raw_response)
+            if isinstance(parsed, dict):
+                for val in parsed.values():
+                    if isinstance(val, list):
+                        parsed = val
+                        break
             if isinstance(parsed, list):
                 return parsed
     except Exception as e:
@@ -197,6 +245,27 @@ def _ollama_batch_analyze(articles: list[models.NewsArticle]) -> list[dict]:
 
     # Fallback if Ollama response parsing failed
     return [_nlp_fallback_score(a.title, a.summary) for a in articles]
+
+
+def _apply_sentiment(art: models.NewsArticle, r: dict):
+    try:
+        score = float(r.get("score", 50.0))
+    except (TypeError, ValueError):
+        score = 50.0
+    score = max(0.0, min(100.0, score))
+    label = r.get("label")
+    if label not in ("Bullish", "Bearish", "Neutral"):
+        label = "Bullish" if score >= 58.0 else ("Bearish" if score <= 42.0 else "Neutral")
+    catalysts = r.get("catalysts")
+    if isinstance(catalysts, str):
+        catalysts = [catalysts]
+    elif not isinstance(catalysts, list) or not catalysts:
+        catalysts = ["General Market"]
+    art.sentiment_score = score
+    art.sentiment_label = label
+    art.catalysts = json.dumps([str(c) for c in catalysts[:5]])
+    art.sentiment_reasoning = str(r.get("reasoning") or "")
+    art.sentiment_analyzed_at = datetime.now(timezone.utc)
 
 
 def analyze_unprocessed_news(db: Session, batch_size: int = 10, limit: int = 40) -> int:
@@ -221,27 +290,20 @@ def analyze_unprocessed_news(db: Session, batch_size: int = 10, limit: int = 40)
     # Process in groups of batch_size
     for i in range(0, len(unprocessed), batch_size):
         chunk = unprocessed[i:i + batch_size]
+        result_map = {}
         if ollama_ready:
             results = _ollama_batch_analyze(chunk)
-            # Map results by id if returned
-            result_map = {r.get("id"): r for r in results if isinstance(r, dict)}
-            for art in chunk:
-                r = result_map.get(art.id) or _nlp_fallback_score(art.title, art.summary)
-                art.sentiment_score = float(r.get("score", 50.0))
-                art.sentiment_label = r.get("label", "Neutral")
-                art.catalysts = json.dumps(r.get("catalysts", ["General Market"]))
-                art.sentiment_reasoning = r.get("reasoning", "")
-                art.sentiment_analyzed_at = datetime.now(timezone.utc)
-                processed_count += 1
-        else:
-            for art in chunk:
-                r = _nlp_fallback_score(art.title, art.summary)
-                art.sentiment_score = float(r.get("score", 50.0))
-                art.sentiment_label = r.get("label", "Neutral")
-                art.catalysts = json.dumps(r.get("catalysts", ["General Market"]))
-                art.sentiment_reasoning = r.get("reasoning", "")
-                art.sentiment_analyzed_at = datetime.now(timezone.utc)
-                processed_count += 1
+            for r in results:
+                if isinstance(r, dict) and r.get("id") is not None:
+                    try:
+                        result_map[int(r["id"])] = r
+                    except (TypeError, ValueError):
+                        pass
+
+        for art in chunk:
+            r = result_map.get(art.id) or _nlp_fallback_score(art.title, art.summary)
+            _apply_sentiment(art, r)
+            processed_count += 1
 
     db.commit()
     return processed_count

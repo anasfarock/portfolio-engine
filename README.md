@@ -150,20 +150,23 @@ Financial credential safety is a core design principle. See our [Security Policy
 
 ### Quick Start with Docker Compose (Recommended)
 
-The easiest way to run the complete stack (FastAPI backend, React frontend, and Redis cache) together is using Docker Compose.
+A single command starts the entire stack together: **Frontend**, **Backend + Insights Engine** (Attribution, Recommendations, P&L Calendar), **Redis**, **Celery Worker & Beat**, and **Ollama AI** (`mistral`, pulled in the background on first launch while the app boots immediately).
 
 ```bash
-# 1. Start the stack (Frontend + Backend + Redis)
-docker compose up -d
+# Start the complete stack in one command (macOS, Linux, Windows)
+docker compose up --build -d
 
-# 2. View live logs (optional)
+# View live logs (optional)
 docker compose logs -f
 ```
 
 - 🖥️ **Frontend**: [http://localhost:5173](http://localhost:5173) (Vite dev server with live Hot Module Reload)
-- ⚙️ **Backend API**: [http://localhost:8000](http://localhost:8000) (FastAPI with auto-reload)
+- ⚙️ **Backend API**: [http://localhost:8000](http://localhost:8000) (FastAPI + Insights Engine with auto-reload)
 - 📚 **Swagger Docs**: [http://localhost:8000/docs](http://localhost:8000/docs)
-- ⚡ **Redis Cache**: `localhost:6379` (active for live price caching)
+- ⚡ **Redis Cache**: `localhost:6379` (live price caching, analytics cache & Celery broker)
+- 🤖 **Ollama AI**: runs on the internal Docker network (`ollama:11434`) so it won't conflict with a host Ollama install. On **Apple Silicon Macs**, if you prefer Metal GPU acceleration, run `ollama serve && ollama pull mistral` natively on macOS and the backend will automatically use it first.
+
+> **macOS / Fresh Clone Note**: Ensure Docker Desktop has at least 6–8 GB RAM allocated if running `mistral` inside the container, or set `OLLAMA_MODEL=qwen2.5:3b` in `.env`. While the model downloads on first boot, sentiment analysis seamlessly uses the built-in financial NLP fallback and upgrades automatically once ready.
 
 #### Common Docker Compose Commands:
 ```bash
@@ -173,13 +176,10 @@ docker compose down
 # Rebuild containers after updating dependencies
 docker compose up --build
 
-# Run with Celery background worker & periodic scheduler
-docker compose --profile celery up -d
-
 # Run with PostgreSQL instead of SQLite
 docker compose --profile postgres up -d
 
-# Run optimized production bundle (Nginx + multi-worker Uvicorn)
+# Run optimized production bundle (Nginx + multi-worker Uvicorn + Celery + Redis + Ollama)
 docker compose -f docker-compose.prod.yml up --build -d
 ```
 

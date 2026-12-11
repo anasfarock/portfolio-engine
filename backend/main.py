@@ -27,14 +27,18 @@ from services.news_service import ingest_articles
 # Create tables if they don't exist
 models.Base.metadata.create_all(bind=database.engine)
 
+def _run_news_ingest():
+    db = database.SessionLocal()
+    try:
+        ingest_articles(db)
+    finally:
+        db.close()
+
 async def background_news_fetch():
+    await asyncio.sleep(3)  # let server and Docker healthcheck come up immediately
     while True:
         try:
-            db = database.SessionLocal()
-            try:
-                ingest_articles(db)
-            finally:
-                db.close()
+            await asyncio.to_thread(_run_news_ingest)
         except Exception as e:
             print(f"Background news fetch failed: {e}")
         await asyncio.sleep(1800) # 30 minutes
@@ -52,8 +56,11 @@ origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()] if cors_
     "http://localhost:5173",
     "http://127.0.0.1:5173",
     "http://localhost:80",
+    "http://127.0.0.1:80",
     "http://localhost:3000",
+    "http://127.0.0.1:3000",
     "http://localhost",
+    "http://127.0.0.1",
 ]
 
 app.add_middleware(
@@ -573,12 +580,13 @@ def export_user_data_pdf(
         headers={"Content-Disposition": f"attachment; filename=spa_portfolio_export_{date_str}.pdf"}
     )
 
-from routers import brokers, portfolio, market, news, analytics
+from routers import brokers, portfolio, market, news, analytics, insights
 
 app.include_router(brokers.router)
 app.include_router(portfolio.router)
 app.include_router(market.router)
 app.include_router(news.router)
 app.include_router(analytics.router)
+app.include_router(insights.router)
 
 # Forcing a reload to pick up python-multipart installation

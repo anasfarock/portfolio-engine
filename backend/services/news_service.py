@@ -1,9 +1,11 @@
 import feedparser
 import hashlib
+import requests
 from datetime import datetime
 from bs4 import BeautifulSoup
 import re
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 import concurrent.futures
 
 from models import NewsArticle
@@ -110,7 +112,13 @@ def infer_sector(tickers: list[str]) -> str | None:
 def fetch_feed(source_name: str, url: str) -> list[dict]:
     articles = []
     try:
-        feed = feedparser.parse(url)
+        resp = requests.get(
+            url,
+            timeout=10,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; SPAIE/1.0)"},
+        )
+        resp.raise_for_status()
+        feed = feedparser.parse(resp.content)
         for entry in feed.entries[:20]:  # Limit to top 20 per feed
             link = entry.get("link", "")
             if not link:
@@ -170,9 +178,14 @@ def ingest_articles(db: Session):
     for url_hash, data in unique_articles.items():
         exists = db.query(NewsArticle).filter(NewsArticle.url_hash == url_hash).first()
         if not exists:
-            article = NewsArticle(**data)
-            db.add(article)
-            new_count += 1
+            try:
+                with db.begin_nested():
+                    article = NewsArticle(**data)
+                    db.add(article)
+                    db.flush()
+                new_count += 1
+            except IntegrityError:
+                pass
             
     db.commit()
     print(f"Inserted {new_count} new articles into the database.")

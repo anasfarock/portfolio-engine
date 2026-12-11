@@ -1,6 +1,73 @@
 services:
   # -----------------------------------------------------------
-  # Backend API (FastAPI)
+  # Redis (Price Caching, Analytics Cache & Celery Broker)
+  # -----------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: portfolio-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - portfolio-net
+
+  # -----------------------------------------------------------
+  # Local AI Engine (Ollama — Sentiment & News Catalysts)
+  # Exposed on the internal network only so it never collides
+  # with a native Ollama daemon already running on the host.
+  # -----------------------------------------------------------
+  ollama:
+    image: ollama/ollama:latest
+    container_name: portfolio-ollama
+    restart: unless-stopped
+    expose:
+      - "11434"
+    environment:
+      - OLLAMA_KEEP_ALIVE=${OLLAMA_KEEP_ALIVE:-5m}
+      - OLLAMA_NUM_PARALLEL=1
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    networks:
+      - portfolio-net
+
+  # Pulls the configured LLM once in the background without blocking startup
+  ollama-init:
+    image: ollama/ollama:latest
+    container_name: portfolio-ollama-init
+    restart: "no"
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-mistral}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if ollama list | awk 'NR>1 {print $$1}' | grep -qxE "($${OLLAMA_MODEL}|$${OLLAMA_MODEL}:latest)"; then
+          echo "Ollama model $${OLLAMA_MODEL} already cached.";
+        else
+          echo "Pulling Ollama model $${OLLAMA_MODEL} (runs in background while app boots)...";
+          ollama pull "$${OLLAMA_MODEL}";
+        fi
+    depends_on:
+      ollama:
+        condition: service_healthy
+    networks:
+      - portfolio-net
+
+  # -----------------------------------------------------------
+  # Backend API (FastAPI + Insights, Attribution, AI Engines)
   # -----------------------------------------------------------
   backend:
     build:
@@ -9,27 +76,125 @@ services:
     container_name: portfolio-backend
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "${BACKEND_PORT:-8000}:8000"
     env_file:
       - path: ./backend/.env
         required: false
       - path: ./.env
         required: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - REDIS_URL=redis://redis:6379
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - OLLAMA_INTERNAL_URL=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-mistral}
+      - AUTO_DEV_ENCRYPTION_KEY=1
+    volumes:
+      # Live reload for backend development (portfolio.db and static persist inside ./backend)
+      - ./backend:/app
+      - /app/__pycache__
+      - /app/venv
+      - /app/.venv
+    command:
+      [
+        "uvicorn",
+        "main:app",
+        "--reload",
+        "--reload-dir",
+        "/app",
+        "--reload-include",
+        "*.py",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+      ]
+    depends_on:
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    networks:
+      - portfolio-net
+
+  # -----------------------------------------------------------
+  # Celery Background Worker (Live Price Caching & RSS Sync)
+  # -----------------------------------------------------------
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: portfolio-celery-worker
+    restart: unless-stopped
+    command: ["celery", "-A", "celery_app.celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    env_file:
+      - path: ./backend/.env
+        required: false
+      - path: ./.env
+        required: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - REDIS_URL=redis://redis:6379
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - OLLAMA_INTERNAL_URL=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-mistral}
+      - AUTO_DEV_ENCRYPTION_KEY=1
+    volumes:
+      - ./backend:/app
+      - /app/__pycache__
+      - /app/venv
+      - /app/.venv
+    depends_on:
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    networks:
+      - portfolio-net
+
+  # -----------------------------------------------------------
+  # Celery Beat Scheduler (Periodic Market & News Refresh)
+  # -----------------------------------------------------------
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: portfolio-celery-beat
+    restart: unless-stopped
+    command: ["celery", "-A", "celery_app.celery_app", "beat", "--loglevel=info", "--schedule=/tmp/celerybeat-schedule"]
+    env_file:
+      - path: ./backend/.env
+        required: false
+      - path: ./.env
+        required: false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       - PYTHONUNBUFFERED=1
       - REDIS_URL=redis://redis:6379
       - CELERY_BROKER_URL=redis://redis:6379/0
       - CELERY_RESULT_BACKEND=redis://redis:6379/1
     volumes:
-      # Live reload for backend development
       - ./backend:/app
       - /app/__pycache__
-      # Persist SQLite database and uploaded avatars
-      - ./backend/portfolio.db:/app/portfolio.db
-      - ./backend/static:/app/static
-    command: ["uvicorn", "main:app", "--reload", "--host", "0.0.0.0", "--port", "8000"]
+      - /app/venv
+      - /app/.venv
     depends_on:
       redis:
+        condition: service_healthy
+      backend:
         condition: service_healthy
     networks:
       - portfolio-net
@@ -45,7 +210,7 @@ services:
     container_name: portfolio-frontend
     restart: unless-stopped
     ports:
-      - "5173:5173"
+      - "${FRONTEND_PORT:-5173}:5173"
     env_file:
       - path: ./frontend/.env
         required: false
@@ -59,100 +224,25 @@ services:
     depends_on:
       backend:
         condition: service_healthy
-    networks:
-      - portfolio-net
-
-  # -----------------------------------------------------------
-  # Redis (Price Caching & Celery Broker)
-  # -----------------------------------------------------------
-  redis:
-    image: redis:7-alpine
-    container_name: portfolio-redis
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5173/ >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
       retries: 5
-    networks:
-      - portfolio-net
-
-  # -----------------------------------------------------------
-  # Optional: Celery Background Worker
-  # Start with: docker compose --profile celery up
-  # -----------------------------------------------------------
-  celery-worker:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: portfolio-celery-worker
-    restart: unless-stopped
-    command: ["celery", "-A", "celery_app.celery_app", "worker", "--loglevel=info"]
-    env_file:
-      - path: ./backend/.env
-        required: false
-    environment:
-      - REDIS_URL=redis://redis:6379
-      - CELERY_BROKER_URL=redis://redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://redis:6379/1
-    volumes:
-      - ./backend:/app
-      - ./backend/portfolio.db:/app/portfolio.db
-    depends_on:
-      redis:
-        condition: service_healthy
-      backend:
-        condition: service_healthy
-    profiles:
-      - celery
-      - all
-    networks:
-      - portfolio-net
-
-  # -----------------------------------------------------------
-  # Optional: Celery Beat Scheduler (Periodic Tasks)
-  # Start with: docker compose --profile celery up
-  # -----------------------------------------------------------
-  celery-beat:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: portfolio-celery-beat
-    restart: unless-stopped
-    command: ["celery", "-A", "celery_app.celery_app", "beat", "--loglevel=info"]
-    env_file:
-      - path: ./backend/.env
-        required: false
-    environment:
-      - REDIS_URL=redis://redis:6379
-      - CELERY_BROKER_URL=redis://redis:6379/0
-      - CELERY_RESULT_BACKEND=redis://redis:6379/1
-    volumes:
-      - ./backend:/app
-      - ./backend/portfolio.db:/app/portfolio.db
-    depends_on:
-      redis:
-        condition: service_healthy
-    profiles:
-      - celery
-      - all
+      start_period: 15s
     networks:
       - portfolio-net
 
   # -----------------------------------------------------------
   # Optional: PostgreSQL Database (Alternative to SQLite)
-  # Start with: docker compose --profile postgres up
+  # Start with: docker compose --profile postgres up -d
   # -----------------------------------------------------------
   db:
     image: postgres:16-alpine
     container_name: portfolio-postgres
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      - "${POSTGRES_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: portfolio
       POSTGRES_PASSWORD: portfolio_password
@@ -172,6 +262,7 @@ services:
 
 volumes:
   redis_data:
+  ollama_data:
   postgres_data:
 
 networks:
